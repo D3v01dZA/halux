@@ -1,6 +1,7 @@
 mqtt:
   name: test
   id: test
+  host: localhost
 
 scripts:
   - name: first
@@ -18,38 +19,38 @@ states:
       - name: inactive
         test:
           type: shell
-          command: ls /workspace/test/active
+          command: test -e /tmp/halux-test-active
           return_code: 1
       - name: active
         test:
           type: shell
-          command: ls /workspace/test/active
+          command: test -e /tmp/halux-test-active
           return_code: 0
         activate:
           type: shell
-          command: touch /workspace/test/active
+          command: touch /tmp/halux-test-active
           return_code: 0
         deactivate:
           type: shell
-          command: rm /workspace/test/active
+          command: rm /tmp/halux-test-active
           return_code: 0
   - name: activity2
     options:
       - name: inactive
         test:
           type: shell
-          command: ls /workspace/test/active2
-          return_code: 2
+          command: test -e /tmp/halux-test-active2
+          return_code: 1
       - name: active
         test:
           type: shell
-          command: ls /workspace/test/active2
+          command: test -e /tmp/halux-test-active2
           return_code: 0
         activate:
           type: shell
-          command: touch /workspace/test/active2
+          command: touch /tmp/halux-test-active2
           return_code: 0
         deactivate:
           type: shell
-          command: rm /workspace/test/active2
+          command: rm /tmp/halux-test-active2
           return_code: 0

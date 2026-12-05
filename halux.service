@@ -1,13 +1,15 @@
 [Unit]
 Description=Halux MQTT Server Controller
-After=network.target
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=30
+StartLimitBurst=100
 
 [Service]
 WorkingDirectory=<halux>/src/
 ExecStart=<halux>/venv/bin/python3 -m run --config <halux>/config.yml
+Environment=PYTHONUNBUFFERED=1
 Restart=on-failure
-StartLimitIntervalSec=30
-StartLimitBurst=100
 
 [Install]
 WantedBy=multi-user.target

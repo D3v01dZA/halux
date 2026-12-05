@@ -1,214 +1,67 @@
-import logging
-import yaml
-import json
 import argparse
+import logging
+import signal
+import sys
+import threading
+
+import yaml
+
+import mqtt
 import script
 import state
-import mqtt
+import util
+from halux import Halux
 
-logging.basicConfig(format="%(asctime)s - %(message)s", level=logging.INFO)
 
-parser = argparse.ArgumentParser(prog="Halux", description="Control a system through MQTT and Home Assistant")
-parser.add_argument("--config", required=True, help="location of the config file")
-args = parser.parse_args()
+def load_config(path):
+    try:
+        with open(path, "r") as file:
+            config_file = yaml.safe_load(file)
+    except OSError as ex:
+        raise util.ConfigError(f"Cannot read config file [{path}]: {ex.strerror}")
+    except yaml.YAMLError as ex:
+        raise util.ConfigError(f"Invalid YAML in [{path}]: {ex}")
+    return util.require_mapping(config_file, "config")
 
-with open(args.config, "r") as file:
-	try:
-		config_file = yaml.safe_load(file)
-	except yaml.YAMLError as ex:
-		logging.error("Invalid Config")
-		print(ex)
-		exit(1)
 
-config = mqtt.create_config(config_file)
-scripts = script.create_scripts(config_file)
-script_broken = False
-script_running = ""
-states = state.create_states(config_file)
+def create_app(config_file):
+    config = mqtt.create_config(config_file)
+    scripts = script.create_scripts(config_file)
+    states = state.create_states(config_file)
+    return config, Halux(config, scripts, states)
 
-logging.info(f"Scripts: {scripts.keys()}")
-logging.info(f"States: {states.keys()}")
 
-def determine_current_option(current_state):
-    logging.info(f"Determining current option for state {current_state.name()}")
-    temp_option = None
-    for key, value in current_state.options().items():
-        if (value.test() is True):
-            logging.info(f"Test [{key}] succeeded")
-            if (temp_option != None):
-                logging.error(f"Test [{key}] succeeded after [{temp_option.name()}] already succeeded")
-            temp_option = value
-        else:
-            logging.info(f"Test [{key}] failed")
-    if (temp_option == None):
-        return None
-    logging.info(f"Determined current option as [{temp_option.name()}] for state {current_state.name()}")
-    return temp_option
+def main(argv=None):
+    logging.basicConfig(format="%(asctime)s - %(threadName)s - %(message)s", level=logging.INFO)
+    parser = argparse.ArgumentParser(prog="Halux", description="Control a system through MQTT and Home Assistant")
+    parser.add_argument("--config", required=True, help="location of the config file")
+    args = parser.parse_args(argv)
 
-def publish_current_option(client, current_state, current_option):
-    logging.info(f"Publishing current state [{current_option}] to [{config.topic}/{config.name}/{current_state.name()}/status]")
-    client.publish(f"{config.topic}/{config.name}/{current_state.name()}/state", current_option, 2, True)
+    try:
+        config, app = create_app(load_config(args.config))
+    except util.ConfigError as ex:
+        logging.error(f"Invalid config: {ex}")
+        return 1
 
-def publish_broken_option(client, current_state):
-    logging.info(f"Publishing broken to [{config.topic}/{config.name}/{current_state.name()}-status/state]")
-    client.publish(f"{config.topic}/{config.name}/{current_state.name()}-status/state", "ON", 2, True)
+    client = mqtt.create_client(config, app)
+    stopping = threading.Event()
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(signum, lambda *_: stopping.set())
 
-def publish_current_options(client):
-    for current_state in states.values():
-        current_option = determine_current_option(current_state)
-        if (current_option is None):
-            publish_broken_option(client, current_state)
-        else:
-            publish_current_option(client, current_state, current_option.name())
+    logging.info(f"MQTT connecting to [{config.host}:{config.port}]")
+    client.connect_async(config.host, config.port, config.keepalive)
+    client.loop_start()
+    stopping.wait()
 
-def publish_available_options(client, current_state):
-    available_options = []
-    for name in current_state.options().keys():
-        available_options.append(name)
-    logging.info(f"Publishing available options [{available_options}] to [homeassistant/select/{config.topic}/{current_state.name()}/config]")
-    json_value = {
-        "name": f"{config.name.title()} Halux {current_state.name().title()}", 
-        "command_topic": f"{config.topic}/{config.name}/{current_state.name()}/activate", 
-        "state_topic": f"{config.topic}/{config.name}/{current_state.name()}/state",
-        "options": available_options,
-        "unique_id": f"{config.id}-{current_state.name()}",
-        "device": {
-            "name": f"{config.name.title()} Halux",
-            "manufacturer": config.topic.title(),
-            "model": "Halux",
-            "ids": config.id
-        }
-    }
-    client.publish(f"homeassistant/select/{config.topic}/{config.id}-{config.name}-{current_state.name()}/config", json.dumps(json_value), 2, True)
-    json_value = {
-        "name": f"{config.name.title()} Halux {current_state.name().title()} Status", 
-        "state_topic": f"{config.topic}/{config.name}/{current_state.name()}-status/state",
-        "unique_id": f"{config.id}-{current_state.name()}-status",
-        "device_class": "problem",
-        "device": {
-            "name": f"{config.name.title()} Halux",
-            "manufacturer": config.topic.title(),
-            "model": "Halux",
-            "ids": config.id
-        }
-    }
-    client.publish(f"homeassistant/binary_sensor/{config.topic}/{config.id}-{config.name}-{current_state.name()}-status/config", json.dumps(json_value), 2, True)
+    logging.info("Shutting down")
+    if client.is_connected():
+        # A clean disconnect does not trigger the last will, so say goodbye explicitly.
+        client.publish(app.availability_topic(), app.UNAVAILABLE, 1, True).wait_for_publish(5)
+    client.disconnect()
+    client.loop_stop()
+    app.stop(timeout=5)
+    return 0
 
-def publish_available_states(client):
-    for current_state in states.values():
-        publish_available_options(client, current_state)
 
-def publish_not_broken_states(client):
-    for current_state in states.values():
-        logging.info(f"Publishing not broken to [{config.topic}/{config.name}/{current_state.name()}-status/state]")
-        client.publish(f"{config.topic}/{config.name}/{current_state.name()}-status/state", "OFF", 2, True)
-
-def subscribe_to_activate_topics(client):
-    for name in scripts.keys():
-        logging.info(f"Subscribing to [{config.topic}/{config.name}/scripts/{name}/activate]")
-        client.subscribe(f"{config.topic}/{config.name}/scripts/{name}/activate", 2)
-    for current_state in states.values():
-        logging.info(f"Subscribing to [{config.topic}/{config.name}/{current_state.name()}/activate]")
-        client.subscribe(f"{config.topic}/{config.name}/{current_state.name()}/activate", 2)
-
-def publish_available_scripts(client):
-    if scripts:
-        for name in scripts.keys():
-            logging.info(f"Publishing available scripts [name] to [homeassistant/button/{config.topic}/{config.id}-{config.name}-{name}-script/config]")
-            json_value = {
-                "name": f"{name.replace('-', ' ').title()} Script", 
-                "command_topic": f"{config.topic}/{config.name}/scripts/{name}/activate", 
-                "unique_id": f"{config.id}-{name}-script",
-                "device": {
-                    "name": f"{config.name.title()} Halux",
-                    "manufacturer": config.topic.title(),
-                    "model": "Halux",
-                    "ids": config.id
-                }
-            }
-            client.publish(f"homeassistant/button/{config.topic}/{config.id}-{config.name}-{name}-script/config", json.dumps(json_value), 2, True)
-        json_value = {
-            "name": f"Scripts Status", 
-            "state_topic": f"{config.topic}/{config.name}/scripts_status/state",
-            "unique_id": f"{config.id}-scripts-status",
-            "device_class": "problem",
-            "device": {
-                "name": f"{config.name.title()} Halux",
-                "manufacturer": config.topic.title(),
-                "model": "Halux",
-                "ids": config.id
-            }
-        }
-        client.publish(f"homeassistant/binary_sensor/{config.topic}/{config.id}-{config.name}-scripts-status/config", json.dumps(json_value), 2, True)
-
-def publish_not_broken_script(client):
-    logging.info(f"Publishing not broken to [{config.topic}/{config.name}/scripts_status/status]")
-    client.publish(f"{config.topic}/{config.name}/scripts_status/state", "OFF", 2, True)
-
-def publish_broken_script(client):
-    logging.info(f"Publishing broken to [{config.topic}/{config.name}/scripts_status/status]")
-    client.publish(f"{config.topic}/{config.name}/scripts_status/state", "ON", 2, True)
-
-def on_connect(client, userdata, flags, rc):
-    if (rc != 0):
-        logging.error(f"MQTT connection dailed with [{rc}]")
-        exit(1)
-    logging.info("MQTT connected")
-    publish_available_scripts(client)
-    publish_not_broken_script(client)
-    publish_available_states(client)
-    publish_not_broken_states(client)
-    publish_current_options(client)
-    subscribe_to_activate_topics(client)
-
-def activate_script(client, name):
-    if (script_broken):
-        logging.warning(f"Script was previously broken")
-        publish_broken_script(client)
-    else:
-        script = scripts.get(name)
-        if (script is None):
-            logging.warning(f"Tried to activate unknown script [{name}] in [{scripts.keys()}]")
-        else:
-            if not script.run():
-                publish_broken_script(client)
-
-def activate_option(client, current_state, name):
-    current_option = determine_current_option(current_state)
-    if (name == "broken"):
-        logging.warning(f"Cannot activate option broken")
-        publish_current_option(client, current_state, current_option.name())
-    elif (current_option is None):
-        logging.warning(f"Cannot change because currently broken")
-        publish_broken_option(client, current_state)
-    elif (current_option.name() == name):
-        logging.info(f"Current option is already [{name}]")
-        publish_current_option(client, current_state, current_option.name())
-    else:
-        option = current_state.options().get(name)
-        if (option is None):
-            logging.warning(f"Tried to activate unknown option [{name}] in [{current_state.options().keys()}]")
-            publish_current_option(client, current_state, current_option.name())
-        elif (current_option.deactivate() is False):
-            logging.warning(f"Failed to deactivate current state [{current_option.name()}]")
-            publish_broken_option(client, current_state)
-        else:
-            if (option.activate()):
-                publish_current_option(client, current_state, name)
-            else:
-                publish_broken_option(client, current_state)
-
-def on_message(client, userdata, msg):
-    handled = False
-    for name in scripts.keys():
-        if (msg.topic == f"{config.topic}/{config.name}/scripts/{name}/activate"):
-            handled = True
-            activate_script(client, name)
-    for current_state in states.values():
-        if (msg.topic == f"{config.topic}/{config.name}/{current_state.name()}/activate"):
-            handled = True
-            activate_option(client, current_state, msg.payload.decode("utf-8"))
-    if not handled:
-        logging.warning(f"MQTT message received but not recognized [{msg.topic}] [{msg.payload}]")
-
-mqtt.run(config, on_connect, on_message)
+if __name__ == "__main__":
+    sys.exit(main())
