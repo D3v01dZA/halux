@@ -49,7 +49,7 @@ states:
 
 A `shell` command succeeds when it exits with `return_code` and, if
 `return_value` is set, its trimmed stdout equals `return_value`. Commands are
-killed and count as failed after `timeout` seconds (default 60).
+killed and count as failed after `timeout` seconds (default 1200).
 
 # topics
 With the defaults above (`<p>` is `halux/<name>`):

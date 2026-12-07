@@ -3,7 +3,7 @@ import subprocess
 
 import util
 
-DEFAULT_TIMEOUT = 60
+DEFAULT_TIMEOUT = 1200
 
 
 class Shell():
